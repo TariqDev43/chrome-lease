@@ -2,5 +2,5 @@
 Description=Shared browser (started and stopped by chrome-lease)
 
 [Service]
-ExecStart=/usr/bin/google-chrome --remote-debugging-port=9222
+ExecStart=/usr/bin/google-chrome
 Restart=no

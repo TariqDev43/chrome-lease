@@ -77,7 +77,9 @@ Paste `examples/agent-instructions.md` into the agent's instructions.
 - **Stopping Chrome closes every tab and window** it has open. Agents should close what they opened and drop the lease when finished. If you do not want that, raise `CHROME_LEASE_IDLE_MIN`.
 - A lease held by an agent that crashed keeps Chrome alive until it expires (default 3 hours) or someone runs `chrome-lease done <who>`.
 - Linux only. It uses `/proc`, `flock` and `pgrep`; it has not been tried on macOS or Windows.
-- Tested with a stand-in browser, not with a real Chrome or Chromium (see `test/run.sh`). The commands you give in custom mode are run as written with `bash -c`.
+- The automated tests use a stand-in browser. Real Google Chrome was checked once by hand on Linux, in headless mode with its own profile: start, two leases, refused stop, idle stop. A normal Chrome window, Chromium and the systemd and cron examples have not been tested.
+- In built-in mode, any other running process named like your browser (for example a headless test Chrome) counts as "already open". Then `use` takes the lease but does not start a second browser.
+- The commands you give in custom mode are run as written with `bash -c`.
 - Only one browser instance is managed per state directory. To manage several, use different `CHROME_LEASE_STATE_DIR` values.
 
 ## Tests
