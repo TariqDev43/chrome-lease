@@ -1,0 +1,2 @@
+# No systemd? Add this with `crontab -e` (chrome-lease installed in ~/.local/bin).
+*/5 * * * * $HOME/.local/bin/chrome-lease idle-check

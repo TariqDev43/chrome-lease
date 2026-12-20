@@ -1,0 +1,7 @@
+[Unit]
+Description=Stop the shared browser when no lease has been held for a while
+
+[Service]
+Type=oneshot
+# Install chrome-lease as ~/.local/bin/chrome-lease (%h is your home folder).
+ExecStart=%h/.local/bin/chrome-lease idle-check

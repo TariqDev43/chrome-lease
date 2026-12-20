@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# chrome-lease: share one browser between several agents or scripts.
+# Take a lease before using the browser, drop it after. With no lease held for a
+# while, `idle-check` (run by a timer) stops the browser to free memory.
+set -u
+VERSION=0.1.0
+
+usage() {
+  cat <<'USAGE'
+chrome-lease 0.1.0 - share one browser; stop it when nobody needs it
+
+  chrome-lease use <who>        take a lease; start the browser if it is not running
+  chrome-lease done <who>       drop the lease
+  chrome-lease status           browser state and current leases
+  chrome-lease who [n]          last n log lines (default 30)
+  chrome-lease idle-check       stop the browser if idle long enough (run from a timer)
+  chrome-lease stop [--force]   stop now; refuses while leases are held unless --force
+  chrome-lease help | --version
+
+<who> = letters, digits, . _ - (max 64, must start with a letter or digit).
+Settings: environment variables or ${XDG_CONFIG_HOME:-~/.config}/chrome-lease/config.
+USAGE
+}
+
+# ---- settings: config file first, real environment wins over the file
+_vars="START STOP RUNNING READY READY_TIMEOUT IDLE_MIN EXPIRY_MIN STATE_DIR BROWSER ARGS SETTLE LOCK_WAIT"
+for _v in $_vars; do
+  _n=CHROME_LEASE_$_v
+  if [ -n "${!_n+x}" ]; then eval "_save_$_v=\${$_n}; _has_$_v=1"; fi
+done
+CONFIG=${CHROME_LEASE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/chrome-lease/config}
+# shellcheck disable=SC1090
+[ -r "$CONFIG" ] && . "$CONFIG"
+for _v in $_vars; do
+  _h=_has_$_v
+  if [ -n "${!_h:-}" ]; then _s=_save_$_v; eval "CHROME_LEASE_$_v=\${$_s}"; fi
+done
+
+START=${CHROME_LEASE_START:-}
+STOPCMD=${CHROME_LEASE_STOP:-}
+RUNCMD=${CHROME_LEASE_RUNNING:-}
+READYCMD=${CHROME_LEASE_READY:-}
+READY_TIMEOUT=${CHROME_LEASE_READY_TIMEOUT:-45}
+IDLE_MIN=${CHROME_LEASE_IDLE_MIN:-10}
+EXPIRY_MIN=${CHROME_LEASE_EXPIRY_MIN:-180}
+S=${CHROME_LEASE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/chrome-lease}
+ARGS=${CHROME_LEASE_ARGS:-}
+SETTLE=${CHROME_LEASE_SETTLE:-1}
+LOCK_WAIT=${CHROME_LEASE_LOCK_WAIT:-120}
+L=$S/leases
+
+die() { echo "chrome-lease: $*" >&2; exit "${2:-1}"; }
+now() { date +%s; }
+isnum() { case "$1" in ''|*[!0-9]*) return 1;; esac; }
+for _v in READY_TIMEOUT IDLE_MIN EXPIRY_MIN LOCK_WAIT; do isnum "${!_v}" || die "setting $_v must be a whole number" 2; done
+
+valid_who() {
+  case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1;; esac
+  [ "${#1}" -le 64 ]
+}
+need_who() { [ -n "${1:-}" ] || die "missing <who>" 2; valid_who "$1" || die "bad name '$1': use letters, digits, . _ - (start with a letter or digit, max 64)" 2; }
+
+setup_state() { mkdir -p "$L" || die "cannot create state dir $S"; }
+lock() {
+  setup_state
+  exec 9>"$S/lock"
+  flock -w "$LOCK_WAIT" 9 || die "could not get the lock in ${LOCK_WAIT}s"
+}
+log() { echo "$(date '+%F %T') $*" >> "$S/who.log"; }
+
+# ---- mode: custom commands, or the built-in "start the browser ourselves"
+custom() { [ -n "$START" ]; }
+if custom; then
+  [ -n "$RUNCMD" ] || die "CHROME_LEASE_RUNNING is required when CHROME_LEASE_START is set" 2
+  [ -n "$STOPCMD" ] || die "CHROME_LEASE_STOP is required when CHROME_LEASE_START is set" 2
+fi
+
+find_browser() {
+  if [ -n "${CHROME_LEASE_BROWSER:-}" ]; then command -v -- "$CHROME_LEASE_BROWSER"; return; fi
+  local b; for b in google-chrome google-chrome-stable chromium chromium-browser chrome; do command -v "$b" && return; done
+  return 1
+}
+
+proc_start() {  # start time (clock ticks since boot) of a pid; field 22 of /proc/<pid>/stat
+  local s; [ -r "/proc/$1/stat" ] || return 1
+  s=$(<"/proc/$1/stat") || return 1; s=${s##*) }
+  # shellcheck disable=SC2086
+  set -- $s; echo "${20}"
+}
+
+# built-in mode: the pid we started, checked against its start time so a reused pid never matches
+ours() {
+  local p t cur
+  [ -r "$S/browser.pid" ] || return 1
+  read -r p t < "$S/browser.pid" || return 1
+  [ -n "$p" ] && [ -n "$t" ] && cur=$(proc_start "$p") && [ "$cur" = "$t" ]
+}
+# built-in mode: a same-named browser process we did not start
+foreign() {
+  local b names n
+  b=$(find_browser) || return 1
+  names="$(basename "$b") $(basename "$(readlink -f "$b")")"
+  case $names in *chrome*) names="$names chrome";; esac   # google-chrome runs as "chrome"
+  for n in $names; do pgrep -u "$(id -u)" -x -- "${n:0:15}" >/dev/null && return 0; done
+  return 1
+}
+# state: running (ours or managed) | foreign | stopped
+state() {
+  if custom; then bash -c "$RUNCMD" >/dev/null 2>&1 9>&- && echo running || echo stopped; return; fi
+  if ours; then echo running; return; fi
+  rm -f "$S/browser.pid"
+  if foreign; then echo foreign; else echo stopped; fi
+}
+
+fresh_list() {  # lease names younger than the expiry
+  local f t n; n=$(now)
+  for f in "$L"/*; do [ -f "$f" ] || continue; t=$(stat -c %Y "$f"); [ $((n - t)) -lt $((EXPIRY_MIN * 60)) ] && basename "$f"; done
+}
+expired_list() {
+  local f t n; n=$(now)
+  for f in "$L"/*; do [ -f "$f" ] || continue; t=$(stat -c %Y "$f"); [ $((n - t)) -ge $((EXPIRY_MIN * 60)) ] && basename "$f"; done
+}
+
+do_stop() {  # caller holds the lock; stops what we manage
+  if custom; then bash -c "$STOPCMD" 9>&-; return; fi
+  local p t i; read -r p t < "$S/browser.pid" 2>/dev/null || return 0
+  ours || { rm -f "$S/browser.pid"; return 0; }
+  kill -TERM "$p" 2>/dev/null
+  for i in $(seq 1 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+  if kill -0 "$p" 2>/dev/null && ours; then kill -KILL "$p" 2>/dev/null; sleep 0.2; fi
+  rm -f "$S/browser.pid"
+}
+
+do_start() {  # returns 0 only when the browser is up and ready
+  if custom; then
+    bash -c "$START" >>"$S/browser.log" 2>&1 9>&- || { echo "chrome-lease: start command failed (see $S/browser.log)" >&2; return 1; }
+  else
+    local b p
+    b=$(find_browser) || { echo "chrome-lease: no browser found (set CHROME_LEASE_BROWSER or CHROME_LEASE_START)" >&2; return 1; }
+    # shellcheck disable=SC2086
+    ( exec setsid "$b" $ARGS </dev/null >>"$S/browser.log" 2>&1 9>&- ) &
+    p=$!
+    sleep "$SETTLE"
+    if ! kill -0 "$p" 2>/dev/null; then echo "chrome-lease: browser exited right after start (see $S/browser.log)" >&2; return 1; fi
+    echo "$p $(proc_start "$p")" > "$S/browser.pid"
+  fi
+  date +%s > "$S/started"
+  local i=0
+  if [ -n "$READYCMD" ]; then
+    until bash -c "$READYCMD" >/dev/null 2>&1 9>&-; do
+      i=$((i + 1)); [ "$i" -gt "$READY_TIMEOUT" ] && { echo "chrome-lease: browser not ready after ${READY_TIMEOUT}s" >&2; return 1; }
+      sleep 1
+    done
+  fi
+  [ "$(state)" = running ] || { echo "chrome-lease: browser is not running after start" >&2; return 1; }
+  return 0
+}
+
+cmd_use() {
+  need_who "${1:-}"; lock
+  local st existed=0; [ -f "$L/$1" ] && existed=1
+  touch "$L/$1"
+  st=$(state)
+  case $st in
+    foreign) log "use  $1 (browser already open, not ours)"; echo "browser already running (not started by chrome-lease); lease: $1"; return 0;;
+    running) log "use  $1"; echo "browser running; lease: $1"; return 0;;
+  esac
+  if do_start; then log "use  $1 (started)"; echo "browser started; lease: $1"; return 0; fi
+  do_stop; rm -f "$L/$1"; log "FAIL start for $1"
+  [ "$existed" = 1 ] && echo "chrome-lease: lease dropped" >&2
+  return 1
+}
+
+cmd_done() {
+  need_who "${1:-}"; lock
+  [ -f "$L/$1" ] || { echo "no lease named '$1' (nothing to drop)"; return 1; }
+  rm -f "$L/$1"; now > "$S/last-release"; log "done $1"
+  local left; left=$(fresh_list | wc -l)
+  echo "dropped $1; $left lease(s) left"
+  [ "$left" -eq 0 ] && echo "browser stops after ${IDLE_MIN} min idle"
+  return 0
+}
+
+cmd_status() {
+  setup_state
+  case $(state) in
+    running) if custom; then echo "browser: running"; else echo "browser: running (started by chrome-lease, pid $(cut -d' ' -f1 "$S/browser.pid"))"; fi;;
+    foreign) echo "browser: running (not started by chrome-lease; left alone)";;
+    *) echo "browser: stopped";;
+  esac
+  local f any=0; echo "leases:"
+  for f in $(fresh_list); do any=1; echo "  $f since $(date -r "$L/$f" +%H:%M)"; done
+  [ $any = 1 ] || echo "  none"
+  for f in $(expired_list); do echo "  $f EXPIRED (older than ${EXPIRY_MIN} min, ignored)"; done
+  return 0
+}
+
+cmd_who() { setup_state; local n=${1:-30}; isnum "$n" || die "who: n must be a number" 2; if [ -s "$S/who.log" ]; then tail -n "$n" "$S/who.log"; else echo "no log yet"; fi; }
+
+cmd_idle() {
+  lock
+  local st last started n; st=$(state)
+  [ "$st" = running ] || return 0              # stopped, or someone else's browser
+  [ -z "$(fresh_list)" ] || return 0
+  last=$(cat "$S/last-release" 2>/dev/null || echo 0); started=$(cat "$S/started" 2>/dev/null || echo 0)
+  [ "$started" -gt "$last" ] && last=$started
+  n=$(now); [ $((n - last)) -ge $((IDLE_MIN * 60)) ] || return 0
+  log "idle ${IDLE_MIN} min, stopping browser"
+  do_stop; [ "$(state)" = running ] && die "browser did not stop"
+  echo "idle for ${IDLE_MIN} min or more: browser stopped"
+  return 0
+}
+
+cmd_stop() {
+  local force=0; [ "${1:-}" = "--force" ] && force=1
+  [ -z "${1:-}" ] || [ $force = 1 ] || die "usage: chrome-lease stop [--force]" 2
+  lock
+  local st; st=$(state)
+  [ "$st" = foreign ] && { echo "browser was not started by chrome-lease; not touching it" >&2; return 1; }
+  if [ $force = 0 ] && [ -n "$(fresh_list)" ]; then echo "leases held:"; fresh_list; return 1; fi
+  [ "$st" = stopped ] && { echo "already stopped"; return 0; }
+  do_stop; log "stop${1:+ $1}"; [ $force = 1 ] && rm -f "$L"/*
+  [ "$(state)" = running ] && die "browser did not stop"
+  echo stopped
+}
+
+case "${1:-}" in
+  use) shift; cmd_use "$@";;
+  done) shift; cmd_done "$@";;
+  status) cmd_status;;
+  who) shift; cmd_who "$@";;
+  idle-check) cmd_idle;;
+  stop) shift; cmd_stop "$@";;
+  --version|version) echo "chrome-lease $VERSION";;
+  help|-h|--help) usage;;
+  *) usage >&2; exit 2;;
+esac
