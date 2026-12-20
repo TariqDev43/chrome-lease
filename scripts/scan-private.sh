@@ -8,7 +8,7 @@ pat='/home/[a-z]|/Users/[A-Za-z]|\.ts\.net|\btail[0-9a-f]{8,}\b|\b100\.(6[4-9]|[
 [ -f scripts/private-words.local.txt ] && pat="$pat|$(grep -v '^#' scripts/private-words.local.txt | paste -sd'|')"
 found=0
 git ls-files -z | xargs -0 grep -aEIn -- "$pat" | grep -v '^scripts/scan-private.sh:' && found=1
-git log -p --all --format='%an <%ae>%n%s%n%b' | grep -aEn -- "$pat" && found=1
+git log -p --all --format='%an <%ae>%n%s%n%b' -- . ':!scripts/scan-private.sh' | grep -aEn -- "$pat" && found=1
 git log --all --format='%ae' | sort -u | grep -v '^hello@builtbytariq.com$' && found=1
 # e-mail addresses in files (other than the project contact)
 git ls-files -z | xargs -0 grep -aEoIh '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}' | grep -vx 'hello@builtbytariq.com' && found=1
