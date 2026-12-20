@@ -1,10 +1,12 @@
 # chrome-lease
 
-One small bash script that lets several AI agents or scripts share one Chrome: each takes a lease before using it and drops it after, and when nobody has held a lease for a while, Chrome is stopped to free memory.
+Let several AI agents share one Chrome without closing it on each other. Each agent takes a *lease* (a "still using it" note) before it starts and drops it when it's done. When no one has held a lease for a while, Chrome is stopped to free memory. One bash script, Linux.
 
 ![Demo: two agents take leases, drop them, and the browser stops](docs/demo.gif)
 
 *The demo shows real output of the script, but with a stand-in browser (a small script that idles) and the idle time set to 0 so it ends quickly. It was not recorded with a real Chrome.*
+
+It grew out of the script our own AI agents use to share Chrome on a small PC with about 7 GB of memory.
 
 ## Quick start
 
@@ -18,7 +20,7 @@ One small bash script that lets several AI agents or scripts share one Chrome: e
    # ... do the browser work, close your own tabs ...
    chrome-lease done my-agent    # drops the lease
    ```
-3. Run `chrome-lease idle-check` every 5 minutes so an unused Chrome gets stopped: a systemd timer (`examples/chrome-lease-idle.*`) or a cron line (`examples/crontab`).
+3. Let it stop Chrome by itself: run `chrome-lease idle-check` every 5 minutes, with a systemd timer (`examples/chrome-lease-idle.*`) or a cron line (`examples/crontab`).
 
 Needs bash, coreutils, `flock` (util-linux) and `pgrep` (procps).
 
@@ -92,6 +94,6 @@ It uses a stand-in browser and a scratch folder (`${TMPDIR:-/tmp}/chrome-lease-t
 
 ## Built by Tariq
 
-Made by Tariq: <https://builtbytariq.com> · hello@builtbytariq.com
+More of what we build: <https://builtbytariq.com> · hello@builtbytariq.com
 
 Licence: MIT, see `LICENSE`.
